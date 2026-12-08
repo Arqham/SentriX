@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentrix-agent"
+version = "1.0.0"
+description = "Autonomous AI security-review agent: plans, scans, verifies and reports source-code vulnerabilities."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Arqham" }]
+keywords = [
+    "security",
+    "sast",
+    "code-review",
+    "langgraph",
+    "pydantic",
+    "llm",
+    "mcp",
+    "vulnerability-scanner",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = [
+    "langgraph>=1.0,<2.0",
+    "pydantic>=2.7,<3.0",
+    "openai>=1.40,<4.0",
+    "mcp>=1.0,<3.0",
+    "numpy>=1.26,<3.0",
+]
+
+[project.optional-dependencies]
+system-trust = ["truststore>=0.9"]
+langfuse = ["langfuse>=2.0"]
+dev = ["pytest>=8.0", "build>=1.0"]
+
+[project.scripts]
+sentrix = "SentriX.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Arqham/SentriX"
+Source = "https://github.com/Arqham/SentriX"
+Issues = "https://github.com/Arqham/SentriX/issues"
+
+[tool.setuptools]
+packages = ["SentriX"]
+
+[tool.setuptools.package-dir]
+SentriX = "."
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

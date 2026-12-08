@@ -1,5 +1,11 @@
 # SentriX
 
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Orchestration: LangGraph](https://img.shields.io/badge/orchestration-LangGraph-1f6feb)](https://langchain-ai.github.io/langgraph/)
+[![Schemas: Pydantic v2](https://img.shields.io/badge/schemas-Pydantic%20v2-e92063)](https://docs.pydantic.dev/)
+[![Tracing: Langfuse](https://img.shields.io/badge/tracing-Langfuse-0ea5e9)](https://langfuse.com)
+
 **An autonomous AI security-review agent for source code.** SentriX plans its own inspection steps, reads the target repository with bounded, read-only tools, re-plans when it discovers something important, verifies every candidate finding against the real source lines, and produces JSON, Markdown and HTML reports — stopping at a human gate before any change is made to a GitHub pull request.
 
 Built with **LangGraph** (orchestration), **Pydantic v2** (strict schema boundaries), an **OpenAI-compatible LLM chain** (NVIDIA NIM / OpenRouter / Groq / any compatible endpoint) and the **GitHub MCP server** (repository, commit and PR context).
@@ -16,6 +22,22 @@ SentriX is designed around two rules:
 - **Autonomy never reaches a mutation.** Write and merge tools are blocked at the tool-dispatch layer. A PR merge can only happen after an explicit `interrupt()` and an explicit human "yes".
 
 Everything else in the design follows from those two constraints.
+
+---
+
+## Quick start
+
+```powershell
+git clone https://github.com/Arqham/SentriX.git
+cd SentriX
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1          # if blocked: Set-ExecutionPolicy -Scope Process Bypass
+pip install -e .
+Copy-Item .env.example .env           # then paste one provider API key
+sentrix --local .
+```
+
+Reports land in `security_reports/` as JSON, Markdown and a self-contained HTML file.
 
 ---
 
@@ -117,14 +139,15 @@ Budgets are enforced in Python, not requested from the model: `MAX_STEPS`, `MAX_
 - A GitHub PAT with repository **read** scope — only for GitHub / PR scanning
 
 ```powershell
-pip install langgraph pydantic openai numpy mcp
+pip install -r requirements.txt
 ```
 
-Optional extras:
+Or install the package itself, which also gives you the `sentrix` command:
 
 ```powershell
-pip install truststore   # use the OS certificate store (helps behind corporate TLS inspection)
-pip install langfuse     # export traces to a Langfuse instance
+pip install -e .                        # editable install
+pip install -e ".[system-trust]"        # + OS certificate store
+pip install -e ".[system-trust,langfuse]"   # + Langfuse tracing
 ```
 
 ---
@@ -203,34 +226,40 @@ MODEL_CHAIN=openrouter:deepseek/deepseek-v4.1-flash,groq:openai/gpt-oss-120b,nvi
 
 ## Usage
 
-`SentriX` is a Python package, so it runs as a module from the directory that **contains** the `SentriX` folder — that is also where `.env` is read from.
+After `pip install -e .` the `sentrix` command works from any directory, and `.env` is read from the **current working directory**.
 
 ```powershell
 # local repository
-python -m SentriX --local "D:\path\to\repo"
+sentrix --local "D:\path\to\repo"
 
 # GitHub repository (default branch)
-python -m SentriX --github owner/repo
+sentrix --github owner/repo
 
 # specific branch or commit
-python -m SentriX --github owner/repo --branch main
-python -m SentriX --github owner/repo --commit a1b2c3d
+sentrix --github owner/repo --branch main
+sentrix --github owner/repo --commit a1b2c3d
 
 # pull-request review
-python -m SentriX --github owner/repo --pr 42
+sentrix --github owner/repo --pr 42
 
 # PR review with the human merge gate
-python -m SentriX --github owner/repo --pr 42 --allow-merge-gate
+sentrix --github owner/repo --pr 42 --allow-merge-gate
 
 # ignore a previous checkpoint and start over
-python -m SentriX --local "D:\path\to\repo" --fresh
+sentrix --local "D:\path\to\repo" --fresh
 ```
 
 `--github` accepts either a full URL or `owner/repo`.
 
-### Running from inside the checkout
+### Running without installing
 
-If your `.env` lives in the project directory and the package folder is `SentriX`, add the parent to `PYTHONPATH` and run from the project directory:
+Use the module form from the directory that **contains** the `SentriX` folder (that is also where `.env` is read from):
+
+```powershell
+python -m SentriX --local "D:\path\to\repo"
+```
+
+Or, from inside the checkout with the parent on `PYTHONPATH`:
 
 ```powershell
 $env:PYTHONPATH = ".."
@@ -271,6 +300,38 @@ Every run writes to `OUTPUT_DIR` (default `security_reports/`):
 | Evaluation | `evaluation_result.json` (when `evaluate.py` runs) |
 
 The JSON report carries `scan_metadata`, a Python-computed `summary` (counts, `overall_risk`), `verified_findings`, the rejected/unverified count, merge status and a `coverage` section listing what was **not** reviewed — coverage gaps are reported, never hidden.
+
+---
+
+## Observability & Langfuse
+
+Every scan is traced locally; Langfuse is an optional, additive export.
+
+**Local traces (on by default).** `observability.py` records each node, LLM call, tool call and verification as a timed span and writes `traces/trace_<uuid>.json` — Langfuse-compatible JSON with per-span status, latency, token counts, errors and metadata. Each trace also carries the **Core 4 metrics** for the run:
+
+| Metric | Meaning |
+|---|---|
+| `p95_latency_ms` | 95th-percentile span latency |
+| `cost_per_request_usd` | token-based estimate (placeholder rate of $0.001 per 1k tokens) |
+| `error_rate` | error spans ÷ total spans |
+| `evaluation_score` | golden-set score, when evaluation runs |
+
+Turn it off with `OBSERVABILITY_ENABLED=false`; move the output with `TRACE_DIR`.
+
+**Langfuse (optional).** To inspect spans as a nested trace in the Langfuse UI:
+
+```powershell
+pip install -e ".[langfuse]"
+```
+
+```dotenv
+LANGFUSE_ENABLED=true
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_HOST=https://cloud.langfuse.com   # or your self-hosted instance
+```
+
+Credentials come from `.env` and are never hardcoded. An `auth_check()` runs at startup, and a misconfigured or unreachable Langfuse disables the export with a warning instead of failing the scan. Spans are emitted as observations via the Langfuse v5 API, nested by parent span, and flushed when the trace is saved. The local JSON trace is written either way, so Langfuse adds visibility without becoming a dependency.
 
 ---
 
@@ -320,3 +381,15 @@ In the reference Java benchmark the agent reaches **17/17 ground-truth locations
 ## Status
 
 Actively developed. The module layout above is the current, canonical implementation; reports, checkpoints and traces are all produced by this package.
+
+---
+
+## Responsible use
+
+SentriX reads source code and sends excerpts to the LLM provider you configure. **Only scan repositories you own or are authorised to assess**, and treat provider data-retention terms as part of your threat model — a self-hosted or local OpenAI-compatible endpoint avoids third-party exposure entirely. Findings are model-assisted and must be reviewed by a human before they are acted on or shared.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,12 @@
+# SentriX runtime dependencies
+# Python 3.10+ required.
+
+langgraph>=1.0,<2.0
+pydantic>=2.7,<3.0
+openai>=1.40,<4.0
+mcp>=1.0,<3.0
+numpy>=1.26,<3.0
+
+# Optional extras (uncomment, or use: pip install -e ".[system-trust,langfuse]")
+# truststore>=0.9     # use the OS certificate store (corporate TLS inspection)
+# langfuse>=2.0       # export span traces to a Langfuse instance
