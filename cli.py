@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from datetime import datetime
@@ -22,6 +23,12 @@ from .config import (
     GITHUB_MCP_ARGS,
     GITHUB_MCP_COMMAND,
     OUTPUT_DIR,
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_ITERATIONS,
+    MAX_LINES_PER_READ,
+    MAX_TOTAL_SOURCE_BYTES,
+    MODEL_CHAIN,
 )
 from .graph import build_agent_graph
 from .mcp import GitHubMCPBridge
@@ -74,8 +81,81 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def validate_runtime_config(args: argparse.Namespace) -> list[str]:
+    """Validate runtime configuration before scanning.
+
+    Returns a list of soft warnings. Hard failures raise SystemExit(2).
+    """
+    warnings: list[str] = []
+
+    # Hard: model chain must have at least one provider with API key
+    if not MODEL_CHAIN:
+        sys.stderr.write("[ERROR] No LLM models configured. Set NVIDIA_/OPENROUTER_/GROQ_*_BASE_URL, *_API_KEY, *_MODEL[_FALLBACKS] in .env, or set MODEL_PROVIDER_ORDER.\n")
+        sys.exit(2)
+
+    # Check if any provider has a resolvable API key
+    has_any_key = any(ref.api_key for ref in MODEL_CHAIN)
+    if not has_any_key:
+        sys.stderr.write("[ERROR] No API keys found for any configured provider.\n")
+        sys.exit(2)
+
+    # Hard: git must be available for --github
+    if args.github and shutil.which("git") is None:
+        sys.stderr.write("[ERROR] Git is required for GitHub scans. Install Git and retry.\n")
+        sys.exit(2)
+
+    # Hard: output directory must be creatable/writable
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        test_file = OUTPUT_DIR / ".write_test"
+        test_file.write_text("test", encoding="utf-8")
+        test_file.unlink()
+    except OSError as exc:
+        sys.stderr.write(f"[ERROR] Output directory not writable: {OUTPUT_DIR} ({exc})\n")
+        sys.exit(2)
+
+    # Hard: bounds checks
+    if MAX_FILE_BYTES <= 0:
+        sys.stderr.write("[ERROR] MAX_FILE_BYTES must be > 0\n")
+        sys.exit(2)
+    if MAX_LINES_PER_READ <= 0:
+        sys.stderr.write("[ERROR] MAX_LINES_PER_READ must be > 0\n")
+        sys.exit(2)
+    if MAX_ITERATIONS <= 0:
+        sys.stderr.write("[ERROR] MAX_ITERATIONS must be > 0\n")
+        sys.exit(2)
+
+    # Soft: only one provider configured (no failover)
+    configured_providers = {ref.provider for ref in MODEL_CHAIN}
+    if len(configured_providers) == 1:
+        warnings.append(f"Only one LLM provider configured ({next(iter(configured_providers))}); no failover available")
+
+    # Soft: Langfuse settings present but no key
+    langfuse_keys = [
+        os.getenv("LANGFUSE_PUBLIC_KEY", "").strip(),
+        os.getenv("LANGFUSE_SECRET_KEY", "").strip(),
+    ]
+    langfuse_enabled = os.getenv("LANGFUSE_ENABLED", "false").strip().lower() in {"true", "1", "yes", "on"}
+    if langfuse_enabled and not all(langfuse_keys):
+        warnings.append("LANGFUSE_ENABLED=true but LANGFUSE_PUBLIC_KEY/SECRET_KEY not set; tracing will be local only")
+
+    # Soft: total source bytes cap can never bind
+    if MAX_TOTAL_SOURCE_BYTES > MAX_FILE_BYTES * MAX_FILES:
+        warnings.append(
+            f"MAX_TOTAL_SOURCE_BYTES ({MAX_TOTAL_SOURCE_BYTES}) exceeds "
+            f"MAX_FILE_BYTES * MAX_FILES ({MAX_FILE_BYTES * MAX_FILES}); "
+            "the total limit will never bind"
+        )
+
+    return warnings
+
+
 def main() -> int:
     args = parse_args()
+    warnings = validate_runtime_config(args)
+    for w in warnings:
+        print(f"[warning] {w}", flush=True)
+
     temp_dir = None
 
     try:

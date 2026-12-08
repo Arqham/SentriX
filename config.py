@@ -70,60 +70,6 @@ class ProviderModelRef:
     provider: str
 
 
-def load_dotenv_file(path: Path = Path(".env")) -> None:
-    if not path.is_file():
-        return
-    try:
-        for raw in path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key, value = key.strip(), value.strip().strip("'\"")
-            if key and key not in os.environ:
-                os.environ[key] = value
-    except OSError as exc:
-        print(f"[warning] Could not read .env: {exc}", flush=True)
-
-
-load_dotenv_file()
-
-
-def get_int_env(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"[warning] Invalid integer for {name}={raw!r}; using {default}.", flush=True)
-        return default
-
-
-def get_float_env(name: str, default: float) -> float:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        print(f"[warning] Invalid float for {name}={raw!r}; using {default}.", flush=True)
-        return default
-
-
-def get_bool_env(name: str, default: str) -> bool:
-    return os.getenv(name, default).strip().lower() in {"true", "1", "yes", "on"}
-
-
-def parse_mcp_args(raw_args: str) -> list[str]:
-    if not raw_args.strip():
-        return []
-    try:
-        return [a for a in shlex.split(raw_args, posix=False) if a.strip()]
-    except ValueError:
-        return [a for a in raw_args.split(" ") if a.strip()]
-
-
 # ---------------------------------------------------------------------------
 # Multi-provider model chain: NVIDIA -> OpenRouter -> Groq -> (cycle back)
 # ---------------------------------------------------------------------------
@@ -241,16 +187,36 @@ else:
         for _ref in _provider_models(_prefix) or []:
             _append_ref(_ref)
 
-if not MODEL_CHAIN:
-    raise RuntimeError(
-        "No LLM models configured. Set NVIDIA_/OPENROUTER_/GROQ_*_BASE_URL, "
-        "*_API_KEY, *_MODEL[_FALLBACKS] in .env, or set MODEL_PROVIDER_ORDER."
-    )
 
 # The "active" model is the first in the chain; fail-over moves forward.
-MODEL = MODEL_CHAIN[0].model
-BASE_URL = MODEL_CHAIN[0].base_url
-API_KEY = MODEL_CHAIN[0].api_key
+def get_active_model() -> ProviderModelRef:
+    """Return the currently active model, raising if chain is empty."""
+    if not MODEL_CHAIN:
+        raise RuntimeError(
+            "No LLM models configured. Set NVIDIA_/OPENROUTER_/GROQ_*_BASE_URL, "
+            "*_API_KEY, *_MODEL[_FALLBACKS] in .env, or set MODEL_PROVIDER_ORDER."
+        )
+    return MODEL_CHAIN[0]
+
+
+# Back-compat accessors: raise if chain is empty (evaluated at call time)
+def get_model() -> str:
+    return get_active_model().model
+
+
+def get_base_url() -> str:
+    return get_active_model().base_url
+
+
+def get_api_key() -> str:
+    return get_active_model().api_key
+
+
+# Module-level attributes for backward compatibility
+# These are set to dummy values; code should use the accessor functions
+MODEL = ""
+BASE_URL = ""
+API_KEY = ""
 
 MAX_FILES = get_int_env("MAX_FILES", 300)
 MAX_FILE_BYTES = get_int_env("MAX_FILE_BYTES", 200_000)
@@ -319,6 +285,16 @@ GT_AUTO_VERIFY = get_bool_env("GT_AUTO_VERIFY", "true")
 
 GITHUB_MCP_COMMAND = os.getenv("GITHUB_MCP_COMMAND", "").strip()
 GITHUB_MCP_ARGS = parse_mcp_args(os.getenv("GITHUB_MCP_ARGS", ""))
+
+# MCP reliability settings
+MCP_TIMEOUT_SECONDS = get_int_env("MCP_TIMEOUT_SECONDS", 60)
+MCP_RETRIES = get_int_env("MCP_RETRIES", 2)
+MCP_RETRY_BASE_DELAY = get_float_env("MCP_RETRY_BASE_DELAY", 1.0)
+MCP_RETRY_MAX_DELAY = get_float_env("MCP_RETRY_MAX_DELAY", 10.0)
+
+# LLM debug logging
+LLM_DEBUG_LOG = os.getenv("LLM_DEBUG_LOG", "").strip()
+LLM_DEBUG_LOG_CONTENT = get_bool_env("LLM_DEBUG_LOG_CONTENT", "false")
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".java", ".js", ".jsx", ".ts", ".tsx", ".go", ".rb", ".php",

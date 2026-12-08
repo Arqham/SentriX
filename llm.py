@@ -20,9 +20,9 @@ from openai import OpenAI
 from pydantic import BaseModel, ValidationError
 
 from .config import (
-    API_KEY,
-    BASE_URL,
     LLM_COOLDOWN_SECONDS,
+    LLM_DEBUG_LOG,
+    LLM_DEBUG_LOG_CONTENT,
     LLM_MAX_OUTPUT_TOKENS_CAP,
     LLM_MAX_RETRIES,
     LLM_MIN_OUTPUT_TOKENS,
@@ -33,12 +33,14 @@ from .config import (
     MAX_CHARS_PER_READ,
     MAX_OUTPUT_TOKENS,
     MAX_TOOL_CALLS_PER_STEP,
-    MODEL,
     MODEL_CHAIN,
     REQUEST_TIMEOUT,
     TEMPERATURE,
     TOP_K,
     TOP_P,
+    get_api_key,
+    get_base_url,
+    get_model,
 )
 from .observability import TraceRecorder
 from .prompts import (
@@ -112,7 +114,10 @@ _STATS: dict[str, int] = {
 
 
 def active_model() -> str:
-    return MODEL_CHAIN[_ACTIVE_INDEX].model if MODEL_CHAIN else MODEL
+    try:
+        return MODEL_CHAIN[_ACTIVE_INDEX].model if MODEL_CHAIN else get_model()
+    except RuntimeError:
+        return ""
 
 
 def active_provider() -> str:
@@ -126,6 +131,65 @@ def models_used() -> list[str]:
 
 def llm_stats() -> dict[str, int]:
     return dict(_STATS)
+
+
+# Debug log file handle (opened on first write)
+_DEBUG_LOG_HANDLE = None
+
+
+def _debug_log_entry(entry: dict[str, Any]) -> None:
+    """Write a JSONL entry to the debug log file if enabled."""
+    global _DEBUG_LOG_HANDLE
+    if not LLM_DEBUG_LOG:
+        return
+    if _DEBUG_LOG_HANDLE is None:
+        try:
+            _DEBUG_LOG_HANDLE = open(LLM_DEBUG_LOG, "a", encoding="utf-8")
+        except OSError:
+            return
+    try:
+        import json as _json
+        _DEBUG_LOG_HANDLE.write(_json.dumps(entry, ensure_ascii=False) + "\n")
+        _DEBUG_LOG_HANDLE.flush()
+    except Exception:
+        pass
+
+
+def _log_llm_call(
+    provider: str,
+    model: str,
+    attempt: int,
+    position: int,
+    start_time: float,
+    prompt_tokens: int,
+    completion_tokens: int,
+    finish_reason: str,
+    error_class: str | None = None,
+    status_code: int | None = None,
+    request_body: dict | None = None,
+    response_body: dict | None = None,
+) -> None:
+    """Log an LLM call attempt to the debug log."""
+    if not LLM_DEBUG_LOG:
+        return
+    entry = {
+        "timestamp": time.time(),
+        "provider": provider,
+        "model": model,
+        "attempt": attempt,
+        "failover_position": position,
+        "latency_ms": int((time.time() - start_time) * 1000),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "finish_reason": finish_reason,
+        "error_class": error_class,
+        "status_code": status_code,
+    }
+    if LLM_DEBUG_LOG_CONTENT:
+        entry["request"] = request_body
+        entry["response"] = response_body
+    _debug_log_entry(entry)
 
 
 def _get_client(ref: Any) -> OpenAI:
@@ -492,14 +556,25 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
 
         while attempt < max_attempts:
             attempt += 1
+            call_start = time.time()
             try:
                 provider_client = _get_client(ref)
                 resp = provider_client.chat.completions.create(model=ref.model, **model_kwargs)
                 message = resp.choices[0].message
 
+                # Extract usage info for logging
+                usage = getattr(resp, "usage", None)
+                prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+                finish_reason = getattr(resp.choices[0], "finish_reason", "unknown") or "unknown"
+
                 # A tool call legitimately has empty content; return it as-is.
                 if getattr(message, "tool_calls", None):
                     _record_success(ref)
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        prompt_tokens, completion_tokens, finish_reason,
+                    )
                     if position > 0:
                         _STATS["failovers"] += 1
                         print(
@@ -512,6 +587,11 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                 text = _response_text(resp)
                 if not text.strip():
                     _STATS["empty_outputs"] += 1
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        prompt_tokens, completion_tokens, finish_reason,
+                        error_class="EmptyOutputError",
+                    )
                     if attempt < max_attempts:
                         model_kwargs = _nudge_for_json(_bump_max_tokens(model_kwargs))
                         print(
@@ -529,6 +609,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                 if text != (message.content or ""):
                     resp = _synthetic_response(resp, text)
                 _record_success(ref)
+                _log_llm_call(
+                    ref.provider, ref.model, attempt, position, call_start,
+                    prompt_tokens, completion_tokens, finish_reason,
+                )
                 if position > 0:
                     _STATS["failovers"] += 1
                     print(
@@ -540,6 +624,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
 
             except EmptyOutputError as exc:
                 last_exc = exc
+                _log_llm_call(
+                    ref.provider, ref.model, attempt, position, call_start,
+                    0, 0, "error", error_class="EmptyOutputError",
+                )
                 if attempt < max_attempts:
                     model_kwargs = _nudge_for_json(_bump_max_tokens(model_kwargs))
                     _sleep_backoff(attempt)
@@ -598,6 +686,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                                 flush=True,
                             )
                             continue
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        0, 0, "error", error_class="InsufficientBudgetError", status_code=status,
+                    )
                     print(
                         f"[llm] {ref.provider}/{ref.model} has insufficient budget "
                         f"({redact_secrets(error_text)[:120]}); trying next model.",
@@ -608,6 +700,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                     break
 
                 if status in _PROVIDER_STATUS_CODES:
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        0, 0, "error", error_class="AuthError", status_code=status,
+                    )
                     print(
                         f"[llm] {ref.provider} authentication/permission failure "
                         f"({status}); cooling down provider and trying next model.",
@@ -630,6 +726,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                             flush=True,
                         )
                         continue
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        0, 0, "error", error_class="BadRequestError", status_code=status,
+                    )
                     print(
                         f"[llm] {ref.provider}/{ref.model} bad request "
                         f"({redact_secrets(error_text)[:120]}); trying next model.",
@@ -640,6 +740,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                     break
 
                 if status in _MODEL_STATUS_CODES:
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        0, 0, "error", error_class="ModelUnavailableError", status_code=status,
+                    )
                     print(
                         f"[llm] {ref.provider}/{ref.model} unavailable "
                         f"(HTTP {status}: {redact_secrets(error_text)[:100]}); "
@@ -653,6 +757,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                 if _is_transient_api_error(exc):
                     if attempt < max_attempts:
                         _STATS["retries"] += 1
+                        _log_llm_call(
+                            ref.provider, ref.model, attempt, position, call_start,
+                            0, 0, "error", error_class=type(exc).__name__, status_code=status,
+                        )
                         print(
                             f"[llm] {ref.provider}/{ref.model} transient failure "
                             f"({type(exc).__name__}: {redact_secrets(error_text)[:100]}); "
@@ -662,6 +770,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                         )
                         _sleep_backoff(attempt, exc)
                         continue
+                    _log_llm_call(
+                        ref.provider, ref.model, attempt, position, call_start,
+                        0, 0, "error", error_class=type(exc).__name__, status_code=status,
+                    )
                     print(
                         f"[llm] {ref.provider}/{ref.model} still failing after "
                         f"{max_attempts} attempts; trying next model.",
@@ -672,6 +784,10 @@ def create_chat_completion(client: OpenAI, **kwargs: Any) -> Any:
                     break
 
                 # Unknown error: log it, cool the model down, and keep going.
+                _log_llm_call(
+                    ref.provider, ref.model, attempt, position, call_start,
+                    0, 0, "error", error_class=type(exc).__name__, status_code=status,
+                )
                 print(
                     f"[llm] {ref.provider}/{ref.model} unexpected error "
                     f"({type(exc).__name__}: {redact_secrets(error_text)[:120]}); "

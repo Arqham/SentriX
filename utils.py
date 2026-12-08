@@ -1,6 +1,7 @@
 """Small deterministic helpers: time, secret redaction, safe paths, merging."""
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,26 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def _reject_symlink_components(root: Path, requested: str) -> None:
+    """Walk each path component with lstat and reject if any is a symlink.
+
+    This prevents TOCTOU where an intermediate directory is a symlink
+    pointing outside the root, which would pass the final `resolve()` check
+    but allow escape at read time.
+    """
+    candidate = PurePosixPath(requested.replace("\\", "/"))
+    parts = list(candidate.parts)
+    current = root
+    for part in parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise ValueError(f"Path component is a symbolic link: {current}")
+        except OSError:
+            # If we can't stat, be conservative and reject
+            raise ValueError(f"Cannot verify path component: {current}")
+
+
 def safe_rel_path(root: Path, requested: str) -> Path:
     if not isinstance(requested, str) or not requested.strip():
         raise ValueError("Path must be a non-empty string")
@@ -41,14 +62,27 @@ def safe_rel_path(root: Path, requested: str) -> Path:
         raise ValueError("Absolute paths and parent traversal are not allowed")
     if re.match(r"^[A-Za-z]:", requested):
         raise ValueError("Drive-letter paths are not allowed")
+
+    # Check each component for symlinks before resolving
+    _reject_symlink_components(root, requested)
+
     target = (root / Path(*candidate.parts)).resolve()
     root_resolved = root.resolve()
+
+    # Belt-and-braces: compare realpath to defeat junction points on Windows
+    try:
+        target_real = Path(os.path.realpath(target))
+        root_real = Path(os.path.realpath(root_resolved))
+        if target_real != root_real and root_real not in target_real.parents:
+            raise ValueError("Path escapes the selected repository (realpath check)")
+    except OSError:
+        pass  # If realpath fails, fall back to resolved check
+
     if target != root_resolved and root_resolved not in target.parents:
         raise ValueError("Path escapes the selected repository")
     if target.is_symlink():
         raise ValueError("Symbolic links are not readable")
     return target
-
 
 
 def _merge_unique_strings(existing: list[str], incoming: list[str], limit: int = 50) -> list[str]:

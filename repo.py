@@ -93,6 +93,12 @@ def read_source_file(root: Path, rel_path: str, start_line: int = 1,
     if start_line < 1:
         raise ValueError("start_line must be >= 1")
     max_lines = max(1, min(int(max_lines), MAX_LINES_PER_READ))
+
+    # Re-check immediately before read (TOCTOU hardening):
+    # The file could have been replaced with a symlink after safe_rel_path returned.
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("File was replaced or is a symbolic link")
+
     raw = path.read_bytes().decode("utf-8", errors="replace")
     lines = raw.splitlines()
     selected = lines[start_line - 1:start_line - 1 + max_lines]

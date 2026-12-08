@@ -4,10 +4,18 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
+import time
 from typing import Any
 
-from .config import MAX_CHARS_PER_READ
+from .config import (
+    MAX_CHARS_PER_READ,
+    MCP_RETRIES,
+    MCP_RETRY_BASE_DELAY,
+    MCP_RETRY_MAX_DELAY,
+    MCP_TIMEOUT_SECONDS,
+)
 from .utils import redact_secrets
 
 
@@ -24,6 +32,41 @@ def extract_mcp_file_paths(payload: Any, inventory: list[str]) -> list[str]:
     return paths
 
 
+def _serialize_mcp_result(res: Any) -> str:
+    """Serialize MCP tool result content blocks to text."""
+    # res.content is a list of TextContent, ImageContent, or EmbeddedResource
+    if hasattr(res, "content") and isinstance(res.content, list):
+        parts: list[str] = []
+        for item in res.content:
+            if hasattr(item, "text"):
+                parts.append(item.text)
+            elif hasattr(item, "data"):
+                parts.append(str(item.data))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return str(res)
+
+
+def _is_transient_mcp_error(text: str) -> bool:
+    """Check if MCP error text indicates a transient failure worth retrying."""
+    if not text:
+        return False
+    lower = text.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "rate limit",
+            "502",
+            "503",
+            "timeout",
+            "timed out",
+            "connection refused",
+            "connection reset",
+            "unavailable",
+            "overloaded",
+        )
+    )
 
 
 class GitHubMCPBridge:
@@ -58,15 +101,70 @@ class GitHubMCPBridge:
                 res = await session.call_tool(tool_name, arguments=arguments)
                 return res
 
+    def _call_with_retry(self, tool_name: str, arguments: dict[str, Any],
+                         allow_mutating: bool = False) -> dict[str, Any]:
+        """Call MCP tool with timeout and retry logic."""
+        last_error: Exception | None = None
+
+        for attempt in range(MCP_RETRIES + 1):
+            try:
+                async def _do_call():
+                    return await asyncio.wait_for(
+                        self._call_tool_async(tool_name, arguments, allow_mutating),
+                        timeout=MCP_TIMEOUT_SECONDS,
+                    )
+
+                res = asyncio.run(_do_call())
+
+                # Check for MCP-level error
+                if hasattr(res, "isError") and res.isError:
+                    error_text = _serialize_mcp_result(res)
+                    if attempt < MCP_RETRIES and _is_transient_mcp_error(error_text):
+                        delay = min(
+                            MCP_RETRY_BASE_DELAY * (2 ** attempt),
+                            MCP_RETRY_MAX_DELAY,
+                        )
+                        delay += random.uniform(0.0, min(1.0, delay * 0.25))
+                        time.sleep(delay)
+                        continue
+                    return {"mcp_tool": tool_name, "error": redact_secrets(error_text)[:500]}
+
+                # Success - serialize content properly
+                text = redact_secrets(_serialize_mcp_result(res))[:MAX_CHARS_PER_READ]
+                return {"mcp_tool": tool_name, "result": text}
+
+            except asyncio.TimeoutError as exc:
+                last_error = exc
+                if attempt < MCP_RETRIES:
+                    delay = min(
+                        MCP_RETRY_BASE_DELAY * (2 ** attempt),
+                        MCP_RETRY_MAX_DELAY,
+                    )
+                    delay += random.uniform(0.0, min(1.0, delay * 0.25))
+                    time.sleep(delay)
+                    continue
+                return {"mcp_tool": tool_name, "error": f"MCP timeout after {MCP_TIMEOUT_SECONDS}s"}
+
+            except Exception as exc:
+                last_error = exc
+                error_text = str(exc)
+                if attempt < MCP_RETRIES and _is_transient_mcp_error(error_text):
+                    delay = min(
+                        MCP_RETRY_BASE_DELAY * (2 ** attempt),
+                        MCP_RETRY_MAX_DELAY,
+                    )
+                    delay += random.uniform(0.0, min(1.0, delay * 0.25))
+                    time.sleep(delay)
+                    continue
+                return {"mcp_tool": tool_name, "error": redact_secrets(error_text)[:500]}
+
+        # Exhausted retries
+        return {"mcp_tool": tool_name, "error": redact_secrets(str(last_error))[:500]}
+
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not self.is_configured():
             return {"error": "GitHub MCP server not configured (set GITHUB_MCP_COMMAND)."}
-        try:
-            raw = asyncio.run(self._call_tool_async(tool_name, arguments))
-            text = redact_secrets(str(raw))[:MAX_CHARS_PER_READ]
-            return {"mcp_tool": tool_name, "result": text}
-        except Exception as exc:
-            return {"mcp_tool": tool_name, "error": redact_secrets(str(exc))[:500]}
+        return self._call_with_retry(tool_name, arguments, allow_mutating=False)
 
     def merge_pull_request(self, owner: str, repo: str, pull_number: int,
                            commit_title: str = "") -> dict[str, Any]:
@@ -83,8 +181,4 @@ class GitHubMCPBridge:
         }
         if commit_title:
             arguments["commit_title"] = commit_title[:200]
-        try:
-            raw = asyncio.run(self._call_tool_async("merge_pull_request", arguments, allow_mutating=True))
-            return {"mcp_tool": "merge_pull_request", "result": redact_secrets(str(raw))[:1000]}
-        except Exception as exc:
-            return {"mcp_tool": "merge_pull_request", "error": redact_secrets(str(exc))[:500]}
+        return self._call_with_retry("merge_pull_request", arguments, allow_mutating=True)

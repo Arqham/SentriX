@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import BASE_URL, MODEL_CHAIN
+from .config import MODEL_CHAIN, get_base_url
 from .findings import _merge_findings
 from .llm import active_model, models_used
 from .schemas import Coverage, FinalReport, ScanSummary, VerifiedFinding
@@ -309,7 +309,7 @@ def build_and_write_reports(state: AgentState, output_dir: Path) -> tuple[Path, 
             "model": active_model(),
             "models_used": models_used(),
             "provider_chain": [f"{ref.provider}/{ref.model}" for ref in MODEL_CHAIN],
-            "provider_base_url": BASE_URL,
+            "provider_base_url": get_base_url(),
             "scan_started_at": state["started_at"],
             "scan_completed_at": utc_now(),
             "files_discovered": len(state["inventory"]),
