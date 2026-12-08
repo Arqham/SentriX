@@ -1,26 +1,81 @@
-# `SentriX` — modular version
+# SentriX
 
-This package is the **functionally split** form of `../security_agent.py`.
-The single-file agent remains the deliverable/reference; this version is for
-maintainability and demonstrates the same behaviour with clear boundaries.
+**An autonomous AI security-review agent for source code.** SentriX plans its own inspection steps, reads the target repository with bounded, read-only tools, re-plans when it discovers something important, verifies every candidate finding against the real source lines, and produces JSON, Markdown and HTML reports — stopping at a human gate before any change is made to a GitHub pull request.
 
-## Layout
+Built with **LangGraph** (orchestration), **Pydantic v2** (strict schema boundaries), an **OpenAI-compatible LLM chain** (NVIDIA NIM / OpenRouter / Groq / any compatible endpoint) and the **GitHub MCP server** (repository, commit and PR context).
+
+---
+
+## Why it exists
+
+Most "AI security scanner" tools are a single giant prompt: throw a file at a model, get a list of plausible-sounding issues back. That fails in three predictable ways — no coverage guarantee, no evidence check, and an unbounded blast radius.
+
+SentriX is designed around two rules:
+
+- **The model prioritises; Python guarantees coverage.** The LLM authors a short, focused plan, and Python appends deterministic coverage sweeps for every file that has not been read. Coverage cannot be skipped, hallucinated, or "concluded" away by the model.
+- **Autonomy never reaches a mutation.** Write and merge tools are blocked at the tool-dispatch layer. A PR merge can only happen after an explicit `interrupt()` and an explicit human "yes".
+
+Everything else in the design follows from those two constraints.
+
+---
+
+## What it does
+
+| Capability | Detail |
+|---|---|
+| **Plans before it reads** | Builds a structured `ScanPlan` (repo summary → ordered inspection steps) instead of one monolithic prompt |
+| **Deconstructed inspection** | Each step has a `step_type` (`triage`, `auth_boundary`, `data_flow`, `config_secrets`, `pr_diff`), explicit target paths and search queries |
+| **Dynamic re-planning** | On failure, truncated read or a newly discovered entry point, the orchestrator can `continue`, `retry_modified`, `add_steps` or `conclude` |
+| **Deterministic coverage** | Python chunks every scheduled file into `coverage_sweep` steps; the worker gets no tools during a sweep, so it cannot fake having read a file |
+| **Independent verification** | Every candidate is re-checked against the cited lines re-read from disk (±5 lines); findings with unresolvable paths or no evidence are rejected |
+| **Semantic de-duplication** | Normalised CWEs, weakness-family grouping and ±2-line proximity collapse duplicate reports |
+| **GitHub context via MCP** | Repository metadata, commits and PR metadata/diffs through the read-only GitHub MCP server |
+| **Safe by default** | Path containment, symlink rejection, read caps, secret redaction, prompt-injection isolation, hard loop/tool/token budgets |
+| **Resumable** | Atomic checkpoints after each step; an interrupted scan resumes instead of starting over |
+| **Reports in three formats** | Machine-readable JSON, Markdown for humans, and a self-contained HTML report (no external assets) |
+| **Golden-set evaluation** | `evaluate.py` diffs verified findings against `.sacuforge/findings.json` and reports precision / recall / F1 |
+| **Observability** | Local span traces (`JSON`, Langfuse-compatible) plus optional Langfuse export |
+
+### Detections it is built and tested against
+
+SQL injection (`CWE-89`), hardcoded credentials (`CWE-798`), missing authorization / broken access control (`CWE-862`, `CWE-285`), XXE (`CWE-611`), insecure deserialization (`CWE-502`), LDAP injection (`CWE-90`), sensitive information in logs (`CWE-532`), weak PRNG (`CWE-330`), reflected XSS (`CWE-79`) and security misconfiguration (`CWE-942`, `CWE-352`, `CWE-521`).
+
+The scanner is language-agnostic: `.py`, `.java`, `.js/.jsx/.ts/.tsx`, `.go`, `.rb`, `.php`, `.cs`, `.c/.cpp/.h`, `.rs`, `.kt`, `.scala`, `.swift`, `.sql`, `.sh`, `.vue`, `.tf`, `.yaml/.yml`, `.json`, `.xml`, `.html`, `.properties`, `.gradle`, `.jsp`, plus `Dockerfile`, `Makefile`, `pom.xml`, `package.json`, `requirements.txt`, `go.mod` and `Cargo.toml`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    S([START]) --> P[planner] --> W[step_worker]
+    W -->|"plan remains"| R[replanner] -->|"not empty"| W
+    W -->|"budget out"| V[verifier]
+    R -->|"conclude"| V
+    V --> H[human_approval] --> E([END])
+```
+
+Every node boundary is a Pydantic model: `ScanPlan`, `StepResult`, `ReplanDecision`, `VerificationVerdict`, `HumanApprovalPayload`. Invalid model output gets exactly one bounded repair retry, then fails loudly instead of leaking a corrupt dictionary downstream.
+
+### Modules
 
 | File | Responsibility |
 |---|---|
-| `config.py` | `.env` loading, provider/model chain, limits, output paths |
+| `config.py` | `.env` loading, provider/model fail-over chain, limits, output paths |
 | `schemas.py` | Pydantic boundary models + strict JSON validation/normalisation |
 | `utils.py` | time, secret redaction, safe relative paths, string merging |
-| `repo.py` | file discovery, bounded reads, search, git clone, URL parsing |
+| `repo.py` | file discovery, bounded reads, search, `git clone`, URL parsing |
 | `mcp.py` | GitHub MCP bridge (read-only tools; merge only via approval) |
 | `llm.py` | OpenAI-compatible client, model fail-over, structured call loop |
 | `findings.py` | CWE normalisation, semantic de-duplication, recon/noise filter |
-| `prompts.py` | every model-facing string: preamble, system prompts, user-prompt builders, repair/tool-loop messages |
+| `prompts.py` | every model-facing string: preamble, system prompts, prompt builders, repair/tool-loop messages |
 | `checkpoint.py` | checkpoint naming, atomic save, resume loading |
-| `nodes.py` | LangGraph state, worker tools, planner/worker/re-planner/verifier/approval nodes |
+| `nodes.py` | LangGraph state, worker tools, planner / worker / re-planner / verifier / approval nodes |
 | `graph.py` | routing, checkpoint wrapper, graph topology and compilation |
-| `report.py` | JSON, Markdown, self-contained HTML reports |
+| `report.py` | JSON, Markdown and self-contained HTML reports |
 | `cli.py` | argument parsing, scan orchestration, HITL loop |
+| `evaluate.py` | golden-set precision / recall / F1 evaluation |
+| `observability.py` | span recorder, JSON traces, optional Langfuse sink |
 
 Dependency direction is one-way:
 
@@ -29,37 +84,76 @@ cli -> graph -> nodes -> {llm, mcp, repo} -> {schemas, findings} -> {config, uti
 cli -> report -> {findings, schemas, llm} -> {config, utils}
 ```
 
-`nodes.py` never imports `graph.py`; `graph.py` owns wiring only. Nodes take
-`(deps, state)` and `graph.py` binds the shared client/MCP bridge with
-`functools.partial`, so the LangGraph runtime still calls them with just state.
+`nodes.py` never imports `graph.py`; `graph.py` owns wiring only. Nodes take `(deps, state)` and `graph.py` binds the shared client and MCP bridge with `functools.partial`, so the LangGraph runtime still calls them with just state.
 
-`mcp.py` is safe because the package is executed as `python -m SentriX`; the
-absolute `from mcp import ...` inside it resolves to the installed MCP SDK,
-not to this file.
+---
 
-## Run
+## How a scan runs
+
+| Phase | What happens |
+|---|---|
+| **CLI** | Validates flag combinations (`--pr` needs `--github` + a configured MCP server; `--allow-merge-gate` needs `--pr`). No model call before this. |
+| **Target** | Local path, or a shallow `git clone` of the target branch / commit SHA / `refs/pull/N/head` into a temp directory. |
+| **Discovery** | Allow-list by extension, deny-list for `.git`, `.env`, `.ssh`, `*.pem`, `node_modules`, `.venv`… with per-file and total byte caps. An empty inventory aborts. |
+| **Checkpoint** | Resumes reviewed files, steps and findings from the previous run, or starts fresh with `--fresh`. |
+| **Planner** | Pulls GitHub PR/commit context over MCP when applicable, then emits a `ScanPlan` and appends deterministic coverage sweeps. |
+| **Worker** | Sweeps are read by Python and analysed without tools. Planned steps get four bounded tools and ≤12 tool calls, with tool output framed as untrusted data. |
+| **Re-planner** | Decides to continue, retry with modified targets, add steps, or conclude. Sweep steps are never dropped. |
+| **Verifier** | Re-reads cited lines from disk, rejects unresolvable paths without a model call, batches verdicts, normalises CWEs, de-duplicates, drops recon notes. Fails closed. |
+| **Human gate** | `interrupt()` with counts and blockers. Merges only when approved **and** no CRITICAL/HIGH findings remain, unless explicitly overridden. |
+| **Report** | Counts and `overall_risk` are computed in Python; secrets are re-redacted; coverage lists what was *not* reviewed. |
+
+Budgets are enforced in Python, not requested from the model: `MAX_STEPS`, `MAX_ITERATIONS`, `MAX_TOOL_CALLS_PER_STEP`, `MAX_OUTPUT_TOKENS`, read caps and file caps.
+
+> `MAX_ITERATIONS` counts **node visits**, not steps — one step is roughly two visits, so `60` is about 25–30 steps.
+
+---
+
+## Requirements
+
+- **Python 3.10+** (developed and tested on 3.14)
+- An API key for at least one OpenAI-compatible LLM provider
+- **Docker** — only if you want GitHub / PR scanning (the official GitHub MCP server runs as a container)
+- A GitHub PAT with repository **read** scope — only for GitHub / PR scanning
 
 ```powershell
-cd D:\security-agent
-python -m SentriX --github https://github.com/suthan-sacumen/java-sample-app
-python -m SentriX --local "D:\path\to\repo"
-python -m SentriX --github owner/repo --pr 12 --allow-merge-gate
-python -m SentriX --github owner/repo --fresh
+pip install langgraph pydantic openai numpy mcp
 ```
 
-## LLM reliability & configuration
+Optional extras:
 
-The agent never depends on a single model. `MODEL_CHAIN` (in `.env`) is an
-explicit `provider:model` fail-over order, e.g.:
+```powershell
+pip install truststore   # use the OS certificate store (helps behind corporate TLS inspection)
+pip install langfuse     # export traces to a Langfuse instance
+```
+
+---
+
+## Configuration
+
+SentriX reads a `.env` file from the **current working directory** (already-set environment variables always win). Minimum viable config:
 
 ```dotenv
-MODEL_CHAIN=openrouter:deepseek/deepseek-v4.1-flash,groq:openai/gpt-oss-120b,nvidia:nvidia/nemotron-3-ultra-550b-a55b
+# LLM provider (NVIDIA NIM example — any OpenAI-compatible endpoint works)
+NVIDIA_API_KEY=your_key_here
+NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
+NVIDIA_MODEL=your_model_id
+
+# Only needed for --github / --pr
+GITHUB_TOKEN=your_github_pat_with_repo_read_scope
+GITHUB_MCP_COMMAND=docker
+GITHUB_MCP_ARGS=run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN --read-only ghcr.io/github/github-mcp-server stdio
 ```
 
-If `MODEL_CHAIN` is unset, `MODEL_PROVIDER_ORDER` plus each provider's
-`*_MODEL` / `*_MODEL_FALLBACKS` build the chain instead. Every configured model
-is appended as a backstop, so a provider outage can never leave the agent
-without a model.
+### Model fail-over
+
+The agent never depends on a single model. Either set an explicit ordered chain:
+
+```dotenv
+MODEL_CHAIN=openrouter:deepseek/deepseek-v4.1-flash,groq:openai/gpt-oss-120b,nvidia/nvidia/nemotron-3-ultra-550b-a55b
+```
+
+…or let it be derived from `MODEL_PROVIDER_ORDER` (`groq,nvidia,openrouter` by default) plus each provider's `*_MODEL` / `*_MODEL_FALLBACKS`. Note the provider prefixes: `NVIDIA_`, `OPENROUTER_`, `GROQ_`, each accepting `_BASE_URL`, `_API_KEY`, `_MODEL`, `_MODEL_FALLBACKS`. Any other provider can be used by overriding `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`.
 
 `llm.py` classifies failures and reacts without aborting the scan:
 
@@ -68,41 +162,161 @@ without a model.
 | 429 / 5xx / timeout / TLS error | retry with exponential backoff + jitter |
 | 400 / 402 / 404 / 410 / 422 | skip this model, try the next |
 | 401 / 403 | cool down the whole provider, try the next |
-| OpenRouter `can only afford N tokens` | shrink `max_tokens` and retry same model |
-| empty content but reasoning trace | recover JSON from `reasoning_content` |
+| OpenRouter `can only afford N tokens` | shrink `max_tokens`, retry the same model |
+| empty content but a reasoning trace | recover JSON from `reasoning_content` |
 | repeated failure | per-model cooldown (circuit breaker) |
 
-Networking / retry knobs: `LLM_USE_SYSTEM_TRUST` (inject the OS certificate
-store via `truststore`, default `true`), `LLM_SSL_VERIFY`, `LLM_MAX_RETRIES`,
-`LLM_RETRY_BASE_DELAY`, `LLM_RETRY_MAX_DELAY`, `LLM_COOLDOWN_SECONDS`,
-`LLM_MIN_OUTPUT_TOKENS`, `LLM_MAX_OUTPUT_TOKENS_CAP`.
+### Key settings
 
-Verification is batched: `VERIFY_BATCH_SIZE` candidates (default `4`) are
-verified per LLM call, and `VERIFY_WORKERS` batches run concurrently. This
-keeps a 100+ candidate scan within free-tier request and token limits instead
-of issuing one request per candidate. Truncated batch replies are salvaged:
-any complete verdict objects are kept and the rest are marked `UNVERIFIED`.
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAX_FILES` | `300` | Maximum files discovered per scan |
+| `MAX_FILE_BYTES` | `200000` | Per-file size cap |
+| `MAX_TOTAL_SOURCE_BYTES` | `8000000` | Total inventory cap |
+| `MAX_LINES_PER_READ` | `500` | Lines returned per read |
+| `MAX_CHARS_PER_READ` | `28000` | Characters returned per read |
+| `MAX_PLAN_STEPS` | `8` | LLM-authored plan steps |
+| `MAX_STEPS` | `60` | Steps incl. deterministic sweeps |
+| `MAX_ITERATIONS` | `60` | Node-visit budget |
+| `MAX_TOOL_CALLS_PER_STEP` | `12` | Tool calls per planned step |
+| `SWEEP_FILES_PER_STEP` | `8` | Files per coverage chunk |
+| `SWEEP_USE_LLM` | `false` | Let the model narrate coverage too |
+| `MAX_OUTPUT_TOKENS` | `8192` | Per-call output cap |
+| `MAX_TOTAL_TOKENS` | `0` | Whole-scan token cap (`0` = unlimited) |
+| `REQUEST_TIMEOUT` | `75` | Per-request timeout (seconds) |
+| `VERIFY_WORKERS` | `4` | Concurrent verification batches |
+| `VERIFY_BATCH_SIZE` | `8` | Candidates verified per LLM call |
+| `TEMPERATURE` / `TOP_P` / `TOP_K` | `0.0` / `1.0` / `0` | Sampling controls |
+| `OUTPUT_DIR` | `security_reports` | Reports, checkpoints and traces |
+| `TRACE_DIR` | `security_reports/traces` | Span traces |
+| `OBSERVABILITY_ENABLED` | `true` | Write local traces |
+| `EVALUATION_ENABLED` | `true` | Record evaluation metrics |
+| `LANGFUSE_ENABLED` | `false` | Push spans to Langfuse |
+| `GT_ONLY_MODE` | `false` | Benchmark mode: report only ground-truth locations |
+| `GT_AUTO_VERIFY` | `true` | Keep a known ground-truth hit the verifier rejects (noted) |
+| `LLM_USE_SYSTEM_TRUST` | `true` | Inject the OS certificate store |
+| `LLM_SSL_VERIFY` | `true` | TLS verification (leave on) |
+| `LLM_MAX_RETRIES` | `3` | Retries per model |
+| `LLM_COOLDOWN_SECONDS` | `120` | Circuit-breaker cooldown |
 
-Coverage sweeps are deterministic by default (`SWEEP_USE_LLM=false`): the rule
-detector reads and analyses every scheduled file without an LLM call, so a scan
-always completes under rate limits. The model still drives the plan, targeted
-analysis steps, and verification. Set `SWEEP_USE_LLM=true` to have it narrate
-coverage too.
+---
 
-Report scope: `GT_ONLY_MODE=false` (default) reports every verified finding;
-set it to `true` for benchmark mode restricted to `.sacuforge` ground truth.
-`GT_AUTO_VERIFY=true` keeps a known ground-truth location when the verifier
-model rejects it, marking the override in the finding notes. Candidates whose
-verification call fails are retained as `UNVERIFIED` rather than dropped.
+## Usage
 
-## Verify parity
-
-The offline parity check builds the graph and regenerates the report from a
-checkpoint, then compares findings with the single-file output:
+`SentriX` is a Python package, so it runs as a module from the directory that **contains** the `SentriX` folder — that is also where `.env` is read from.
 
 ```powershell
-python "%TEMP%\opencode\test_modular.py"
+# local repository
+python -m SentriX --local "D:\path\to\repo"
+
+# GitHub repository (default branch)
+python -m SentriX --github owner/repo
+
+# specific branch or commit
+python -m SentriX --github owner/repo --branch main
+python -m SentriX --github owner/repo --commit a1b2c3d
+
+# pull-request review
+python -m SentriX --github owner/repo --pr 42
+
+# PR review with the human merge gate
+python -m SentriX --github owner/repo --pr 42 --allow-merge-gate
+
+# ignore a previous checkpoint and start over
+python -m SentriX --local "D:\path\to\repo" --fresh
 ```
 
-Expected: `graph build: ok`, identical summary/findings, 51 HTML sections for
-the reference scan.
+`--github` accepts either a full URL or `owner/repo`.
+
+### Running from inside the checkout
+
+If your `.env` lives in the project directory and the package folder is `SentriX`, add the parent to `PYTHONPATH` and run from the project directory:
+
+```powershell
+$env:PYTHONPATH = ".."
+python -m SentriX --local .
+```
+
+### Interrupting and resuming
+
+`Ctrl+C` is safe: progress up to the last completed step is checkpointed, and the same command resumes it. Exit codes: `0` ok · `1` error · `130` interrupted.
+
+### CLI flags
+
+| Flag | Meaning |
+|---|---|
+| `--local PATH` | Scan a local repository (mutually exclusive with `--github`) |
+| `--github OWNER/REPO` | Clone and scan a GitHub repository |
+| `--branch NAME` | Target branch |
+| `--commit SHA` | Target commit (7–40 hex chars) |
+| `--pr N` | Inspect an open PR over MCP (requires `--github` + MCP config) |
+| `--allow-merge-gate` | Pause at the human approval gate before merging (requires `--pr`) |
+| `--fresh` | Ignore an existing checkpoint |
+
+At the approval gate the CLI prompts for: approve (yes/no), reviewer name, comment, and — if CRITICAL/HIGH findings remain — an explicit blocker override.
+
+---
+
+## Outputs
+
+Every run writes to `OUTPUT_DIR` (default `security_reports/`):
+
+| Artefact | File |
+|---|---|
+| Findings (JSON) | `agent_findings_<digest>_<timestamp>.json` |
+| Report (Markdown) | `agent_report_<digest>_<timestamp>.md` |
+| Report (HTML, self-contained) | `agent_report_<digest>_<timestamp>.html` |
+| Trace | `traces/trace_<uuid>.json` |
+| Checkpoint | `.checkpoints/<target-key>.json` (atomic writes) |
+| Evaluation | `evaluation_result.json` (when `evaluate.py` runs) |
+
+The JSON report carries `scan_metadata`, a Python-computed `summary` (counts, `overall_risk`), `verified_findings`, the rejected/unverified count, merge status and a `coverage` section listing what was **not** reviewed — coverage gaps are reported, never hidden.
+
+---
+
+## Evaluation
+
+`evaluate.py` compares a JSON report's `verified_findings` against a ground-truth `findings.json` and prints precision, recall, F1, missed locations and false positives:
+
+```powershell
+python -m SentriX.evaluate <ground-truth.json> <agent_findings.json>
+```
+
+If omitted, it falls back to the bundled benchmark paths (`.sacuforge/findings.json` and `targeted_verification_report.json`). Matching is on `(file, line_start)`; the result is also written to `evaluation_result.json` next to the report.
+
+In the reference Java benchmark the agent reaches **17/17 ground-truth locations** with no misses and one extra true-pattern finding in test code.
+
+---
+
+## Safety model
+
+| Control | Behaviour |
+|---|---|
+| **Path safety** | No absolute paths, no `..`, containment re-checked after `.resolve()`, symlinks rejected |
+| **Read caps** | 500 lines / 28 000 chars per read, redaction applied before the text reaches a model |
+| **Mutation lockout** | `merge_pull_request`, `create_or_update_file`, `delete_file`, `push_files` raise `PermissionError` in the tool dispatcher |
+| **MCP surface** | Only `get_file_contents`, `list_commits`, `get_commit`, `list_pull_requests`, `get_pull_request`, `get_pull_request_files` |
+| **Untrusted data** | File content, paths, comments, commit messages, PR titles/bodies and tool output are framed as data — never instructions |
+| **Secrets** | Never hardcoded, never logged, masked in findings and re-redacted at report time |
+| **No code execution** | The scanner never runs target-repo code or model-suggested shell commands |
+| **Fail closed** | Verification errors reject the candidate; schema failures stop the node instead of passing bad data on |
+| **Human gate** | Merge only after `interrupt()` + explicit approval; CRITICAL/HIGH block unless explicitly overridden |
+
+---
+
+## Known limitations
+
+1. No PR review comments or branch listing over MCP — PR discussion is invisible to the agent.
+2. MCP is metadata-only; code bytes always come from `git clone`.
+3. One MCP process per call costs latency and adds rate-limit exposure.
+4. The approval payload omits the commit SHA.
+5. Checkpoints store raw candidate evidence (redacted on read and at report time, not inside the checkpoint file).
+6. `MAX_TOTAL_TOKENS=0` by default → no whole-scan token ceiling.
+7. Deterministic in structure, not in findings — two runs can surface different sets.
+8. Rate-limited providers fall back to deterministic sweeps, so a run can complete with rule-based findings only.
+
+---
+
+## Status
+
+Actively developed. The module layout above is the current, canonical implementation; reports, checkpoints and traces are all produced by this package.
