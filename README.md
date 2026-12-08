@@ -5,6 +5,7 @@
 [![Orchestration: LangGraph](https://img.shields.io/badge/orchestration-LangGraph-1f6feb)](https://langchain-ai.github.io/langgraph/)
 [![Schemas: Pydantic v2](https://img.shields.io/badge/schemas-Pydantic%20v2-e92063)](https://docs.pydantic.dev/)
 [![Tracing: Langfuse](https://img.shields.io/badge/tracing-Langfuse-0ea5e9)](https://langfuse.com)
+[![CI](https://github.com/Arqham/SentriX/actions/workflows/ci.yml/badge.svg)](https://github.com/Arqham/SentriX/actions/workflows/ci.yml)
 
 **An autonomous AI security-review agent for source code.** SentriX plans its own inspection steps, reads the target repository with bounded, read-only tools, re-plans when it discovers something important, verifies every candidate finding against the real source lines, and produces JSON, Markdown and HTML reports — stopping at a human gate before any change is made to a GitHub pull request.
 
@@ -346,6 +347,27 @@ python -m SentriX.evaluate <ground-truth.json> <agent_findings.json>
 If omitted, it falls back to the bundled benchmark paths (`.sacuforge/findings.json` and `targeted_verification_report.json`). Matching is on `(file, line_start)`; the result is also written to `evaluation_result.json` next to the report.
 
 In the reference Java benchmark the agent reaches **17/17 ground-truth locations** with no misses and one extra true-pattern finding in test code.
+
+---
+
+## Tests
+
+```powershell
+pip install -e ".[dev]"
+python -m pytest -q
+```
+
+The suite runs offline — no model calls, no network, no Docker. It covers:
+
+- **Path containment** — `../` traversal, absolute paths, Windows drive letters, symlinks that escape the root.
+- **Secret redaction** — `key = value` shapes, AWS access keys, GitHub tokens, PEM private keys.
+- **Discovery and reads** — `.env`, `node_modules`, unsupported extensions excluded; line numbering, read caps, sensitive-file rejection.
+- **Pydantic boundaries** — reversed line ranges, escaping paths, unknown severities, fenced/JSON-in-prose recovery, placeholder findings dropped, all-placeholder loud failure, narrative defaults that never invent evidence.
+- **Findings pipeline** — CWE recovery, near-line de-duplication, different families kept apart, recon/speculation filtered out.
+- **Checkpoints** — round-trip, corrupt-file handling, atomic write with no `.tmp` left behind, stable target keys.
+- **Guardrails** — every mutating MCP tool blocked, worker tool allow-list, CLI flag validation.
+
+CI (`.github/workflows/ci.yml`) runs the suite on Python 3.10 and 3.13 for every push and pull request.
 
 ---
 

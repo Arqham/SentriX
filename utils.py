@@ -17,6 +17,13 @@ def redact_secrets(text: str) -> str:
         text,
     )
     text = re.sub(r"(?i)(AKIA[0-9A-Z]{16})", "[REDACTED_AWS_ACCESS_KEY]", text)
+    # GitHub tokens appear in repos this tool scans; mask them on sight rather
+    # than relying on a `key = value` shape.
+    text = re.sub(
+        r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        "[REDACTED_GITHUB_TOKEN]",
+        text,
+    )
     text = re.sub(
         r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
         "[REDACTED_PRIVATE_KEY]",

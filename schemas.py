@@ -53,6 +53,8 @@ class CandidateFinding(BaseModel):
         posix = PurePosixPath(self.file.replace("\\", "/"))
         if posix.is_absolute() or ".." in posix.parts:
             raise ValueError("Finding file path must be repository-relative without '..'")
+        if re.match(r"^[A-Za-z]:", self.file):
+            raise ValueError("Finding file path must be repository-relative without a drive letter")
         self.file = posix.as_posix()
         return self
 
@@ -122,6 +124,8 @@ class VerifiedFinding(BaseModel):
         posix = PurePosixPath(self.file.replace("\\", "/"))
         if posix.is_absolute() or ".." in posix.parts:
             raise ValueError("Finding file path must be repository-relative without '..'")
+        if re.match(r"^[A-Za-z]:", self.file):
+            raise ValueError("Finding file path must be repository-relative without a drive letter")
         self.file = posix.as_posix()
         return self
 
