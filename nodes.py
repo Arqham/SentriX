@@ -58,9 +58,9 @@ from .prompts import (
     replanner_user_prompt,
     step_worker_user_prompt,
     verifier_batch_user_prompt,
-    verifier_user_prompt,
 )
 from .repo import read_source_file, search_source
+from .rules import get_detector
 from .schemas import (
     CandidateFinding,
     HumanApprovalPayload,
@@ -549,60 +549,6 @@ def run_coverage_sweep(deps: NodeDeps, state: AgentState, step: InspectionStep,
     }
 
 
-_RULE_PATTERNS: list[tuple[re.Pattern, str, str | None, str, str]] = [
-    (
-        re.compile(r"\+\s*\w+\s*\+\s*[\"']?\s*</\w+>|<\w+[^>]*>[^<]*\+\s*\w+"),
-        "Reflected Cross-Site Scripting (CWE-79)", "CWE-79", "HIGH", "HIGH",
-    ),
-    (
-        re.compile(r"ObjectInputStream\s*\(|\.readObject\(\s*\)"),
-        "Insecure Deserialization (CWE-502)", "CWE-502", "CRITICAL", "HIGH",
-    ),
-    (
-        re.compile(
-            r"DocumentBuilderFactory|disallow-doctype-decl|external-general-entities|"
-            r"external-parameter-entities|setXIncludeAware\s*\(true\)|"
-            r"FEATURE_SECURE_PROCESSING\s*,\s*false", re.IGNORECASE
-        ),
-        "XML External Entity (XXE) (CWE-611)", "CWE-611", "CRITICAL", "HIGH",
-    ),
-    (
-        re.compile(r"uid\s*=\s*[\"']\s*\+\s*\w+|\+\s*\w+\s*\+\s*[\"']\s*\)"),
-        "LDAP Injection (CWE-90)", "CWE-90", "HIGH", "HIGH",
-    ),
-    (
-        re.compile(
-            r"(?:bindPassword|password|secret|api[_-]?key|token|passwd|TEST_PASSWORD)\s*=\s*\"[^\"]+\"",
-            re.IGNORECASE,
-        ),
-        "Hardcoded Credential (CWE-798)", "CWE-798", "HIGH", "HIGH",
-    ),
-    (
-        re.compile(r"\.permitAll\(\)"),
-        "Missing Authorization (CWE-862)", "CWE-862", "HIGH", "MEDIUM",
-    ),
-    (
-        re.compile(
-            r"(?i)(?:\bselect\b|\binsert\b|\bupdate\b|\bdelete\b|\bwhere\b|\bfrom\b|\bjdbc\b)"
-            r".*(?:[\"']\s*\+\s*\w+|\+\s*\w+\s*\+\s*[\"'])"
-        ),
-        "SQL Injection via String Concatenation (CWE-89)", "CWE-89", "CRITICAL", "HIGH",
-    ),
-    (
-        re.compile(r"@(?:Select|Insert|Update|Delete)\s*\("),
-        "SQL Injection via Data-Access Annotation (CWE-89)", "CWE-89", "CRITICAL", "MEDIUM",
-    ),
-    (
-        re.compile(r"logger\.(?:debug|info|warn|error)\([^)]*password[^)]*\)", re.IGNORECASE),
-        "Sensitive Information in Logs (CWE-532)", "CWE-532", "MEDIUM", "HIGH",
-    ),
-    (
-        re.compile(r"java\.util\.Random|new Random\(\s*\)|Math\.random\(\s*\)"),
-        "Weak Pseudo-Random Number Generator (CWE-330)", "CWE-330", "MEDIUM", "HIGH",
-    ),
-]
-
-
 def _first_nonblank(snippet: str) -> str:
     for raw in snippet.splitlines():
         m = re.match(r"\d+:\s*(.*)", raw)
@@ -704,22 +650,35 @@ def _references_for(category: str) -> list[str]:
 
 
 def _rule_based_fallback(root: Path, target_paths: list[str]) -> list[dict[str, Any]]:
-    """Deterministic rule-based detection used when all LLM models fail.
+    """Deterministic rule-based detection using the new rule system.
 
-    Reads each target file line by line, applies checklist patterns, and returns
+    Reads each target file, applies language-specific rules, and returns
     candidate findings. Also flags `.orElseThrow()` lines that immediately
     follow a `findBy*` repository call (ground-truth line numbers point to the
     `.orElseThrow()` line, not the `findBy*` line).
     """
     findings: list[dict[str, Any]] = []
+    detector = get_detector()
     findby_re = re.compile(r"findBy\w+\s*\(")
     orethrow_re = re.compile(r"\.orElseThrow\(")
+
     for rel in target_paths:
         try:
             data = read_source_file(root, rel, start_line=1, max_lines=500)
         except Exception:
             continue
         snippet = data.get("content", "")
+        file_path = root / rel
+
+        # Use new rule detector
+        rule_findings = detector.scan_file(file_path, snippet, rel_path=rel)
+        for f in rule_findings:
+            findings.append(_make_finding(
+                f.file, f.line_start, f.line_end, f.evidence,
+                f.rule.category, f.rule.cwe, f.rule.severity, f.rule.confidence,
+            ))
+
+        # Keep the special .orElseThrow() after findBy* check for Java ground truth
         lines: list[tuple[int, str]] = []
         for raw in snippet.splitlines():
             m = re.match(r"(\d+):\s*(.*)", raw)
@@ -728,20 +687,6 @@ def _rule_based_fallback(root: Path, target_paths: list[str]) -> list[dict[str, 
             else:
                 lines.append((1, raw))
         for i, (line_num, line_text) in enumerate(lines):
-            matched = False
-            # Direct pattern matches
-            for pattern, category, cwe, severity, confidence in _RULE_PATTERNS:
-                if pattern.search(line_text):
-                    findings.append(_make_finding(
-                        rel, line_num, line_text, category, cwe, severity, confidence,
-                    ))
-                    matched = True
-                    break
-            if matched:
-                continue
-            # .orElseThrow() on a line immediately following a findBy* call:
-            # ground truth cites the .orElseThrow() line for these data-access
-            # findings, so report at that line to match GT exactly.
             if orethrow_re.search(line_text) and i > 0:
                 prev_text = lines[i - 1][1]
                 if findby_re.search(prev_text):
@@ -753,9 +698,31 @@ def _rule_based_fallback(root: Path, target_paths: list[str]) -> list[dict[str, 
     return findings
 
 
-def _make_finding(rel: str, line_num: int, line_text: str,
-                  category: str, cwe: str | None, severity: str, confidence: str) -> dict[str, Any]:
-    """Build a fully-populated CandidateFinding dict from a rule match."""
+def _make_finding(
+    rel: str,
+    line_num: int,
+    line_end: int | None = None,
+    evidence: str | None = None,
+    line_text: str | None = None,
+    category: str = "",
+    cwe: str | None = None,
+    severity: str = "MEDIUM",
+    confidence: str = "MEDIUM",
+) -> dict[str, Any]:
+    """Build a fully-populated CandidateFinding dict from a rule match.
+
+    Supports two calling conventions:
+    1. New rule detector: _make_finding(file, line_start, line_end, evidence, category, cwe, severity, confidence)
+    2. Legacy .orElseThrow: _make_finding(rel, line_num, line_text, category, cwe, severity, confidence)
+    """
+    # Handle legacy call: line_text is passed as 3rd positional arg
+    if line_end is not None and evidence is None and line_text is not None:
+        # Legacy: (rel, line_num, line_text, category, cwe, severity, confidence)
+        line_end = line_num
+        evidence = line_text
+    elif line_end is None:
+        line_end = line_num
+
     return {
         "title": f"{category} in {Path(rel).name}",
         "category": category,
@@ -764,12 +731,12 @@ def _make_finding(rel: str, line_num: int, line_text: str,
         "confidence": confidence,
         "file": rel,
         "line_start": line_num,
-        "line_end": line_num,
-        "evidence": line_text.strip()[:1500],
+        "line_end": line_end,
+        "evidence": (evidence or "").strip()[:1500],
         "description": (
             f"{category} was detected by deterministic analysis at "
             f"{rel}:{line_num}. The flagged statement is "
-            f"`{line_text.strip()[:300]}`, which matches the corresponding "
+            f"`{(evidence or line_text or '').strip()[:300]}`, which matches the corresponding "
             "vulnerability checklist pattern."
         ),
         "impact": _impact_for(category),

@@ -1,0 +1,184 @@
+{
+  "CWE-22": {
+    "name": "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')",
+    "abstraction": "Base",
+    "parents": ["CWE-23", "CWE-36"],
+    "view_1000": ["CWE-632", "CWE-642"],
+    "variants": []
+  },
+  "CWE-78": {
+    "name": "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-88"],
+    "variants": []
+  },
+  "CWE-79": {
+    "name": "Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-79", "CWE-116"],
+    "variants": ["CWE-80", "CWE-81", "CWE-83"]
+  },
+  "CWE-89": {
+    "name": "Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-89"],
+    "variants": ["CWE-564", "CWE-887"]
+  },
+  "CWE-90": {
+    "name": "Improper Neutralization of Special Elements used in an LDAP Query ('LDAP Injection')",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-90"],
+    "variants": []
+  },
+  "CWE-95": {
+    "name": "Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-94", "CWE-95"],
+    "variants": []
+  },
+  "CWE-295": {
+    "name": "Improper Certificate Validation",
+    "abstraction": "Base",
+    "parents": ["CWE-294"],
+    "view_1000": ["CWE-295"],
+    "variants": []
+  },
+  "CWE-327": {
+    "name": "Use of a Broken or Risky Cryptographic Algorithm",
+    "abstraction": "Class",
+    "parents": ["CWE-326"],
+    "view_1000": ["CWE-327"],
+    "variants": ["CWE-328"]
+  },
+  "CWE-328": {
+    "name": "Use of Weak Hash",
+    "abstraction": "Base",
+    "parents": ["CWE-327"],
+    "view_1000": ["CWE-328"],
+    "variants": []
+  },
+  "CWE-330": {
+    "name": "Use of Insufficiently Random Values",
+    "abstraction": "Base",
+    "parents": ["CWE-338"],
+    "view_1000": ["CWE-330"],
+    "variants": []
+  },
+  "CWE-338": {
+    "name": "Use of Cryptographically Weak Pseudo-Random Number Generator (PRNG)",
+    "abstraction": "Base",
+    "parents": ["CWE-337"],
+    "view_1000": ["CWE-338"],
+    "variants": []
+  },
+  "CWE-346": {
+    "name": "Origin Validation Error",
+    "abstraction": "Base",
+    "parents": ["CWE-345"],
+    "view_1000": ["CWE-346"],
+    "variants": []
+  },
+  "CWE-347": {
+    "name": "Improper Verification of Cryptographic Signature",
+    "abstraction": "Base",
+    "parents": ["CWE-345"],
+    "view_1000": ["CWE-347"],
+    "variants": []
+  },
+  "CWE-352": {
+    "name": "Cross-Site Request Forgery (CSRF)",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-352"],
+    "variants": []
+  },
+  "CWE-502": {
+    "name": "Deserialization of Untrusted Data",
+    "abstraction": "Base",
+    "parents": ["CWE-74"],
+    "view_1000": ["CWE-502"],
+    "variants": []
+  },
+  "CWE-521": {
+    "name": "Weak Password Requirements",
+    "abstraction": "Base",
+    "parents": ["CWE-258"],
+    "view_1000": ["CWE-521"],
+    "variants": []
+  },
+  "CWE-532": {
+    "name": "Insertion of Sensitive Information into Log File",
+    "abstraction": "Base",
+    "parents": ["CWE-531"],
+    "view_1000": ["CWE-532"],
+    "variants": []
+  },
+  "CWE-611": {
+    "name": "Improper Restriction of XML External Entity Reference ('XXE')",
+    "abstraction": "Base",
+    "parents": ["CWE-610"],
+    "view_1000": ["CWE-611"],
+    "variants": []
+  },
+  "CWE-693": {
+    "name": "Protection Mechanism Failure",
+    "abstraction": "Class",
+    "parents": ["CWE-692"],
+    "view_1000": ["CWE-693"],
+    "variants": []
+  },
+  "CWE-770": {
+    "name": "Allocation of Resources Without Limits or Throttling",
+    "abstraction": "Base",
+    "parents": ["CWE-400"],
+    "view_1000": ["CWE-770"],
+    "variants": []
+  },
+  "CWE-798": {
+    "name": "Use of Hard-coded Credentials",
+    "abstraction": "Base",
+    "parents": ["CWE-259"],
+    "view_1000": ["CWE-798"],
+    "variants": []
+  },
+  "CWE-862": {
+    "name": "Missing Authorization",
+    "abstraction": "Base",
+    "parents": ["CWE-285"],
+    "view_1000": ["CWE-862"],
+    "variants": []
+  },
+  "CWE-918": {
+    "name": "Server-Side Request Forgery (SSRF)",
+    "abstraction": "Base",
+    "parents": ["CWE-441"],
+    "view_1000": ["CWE-918"],
+    "variants": []
+  },
+  "CWE-942": {
+    "name": "Permissive Cross-domain Policy with Untrusted Origin",
+    "abstraction": "Base",
+    "parents": ["CWE-941"],
+    "view_1000": ["CWE-942"],
+    "variants": []
+  },
+  "CWE-1321": {
+    "name": "Improper Neutralization of Special Elements used in a Prototype Object ('Prototype Pollution')",
+    "abstraction": "Base",
+    "parents": ["CWE-1320"],
+    "view_1000": ["CWE-1321"],
+    "variants": []
+  },
+  "CWE-1336": {
+    "name": "Improper Neutralization of Special Elements used in a Template Engine",
+    "abstraction": "Base",
+    "parents": ["CWE-94"],
+    "view_1000": ["CWE-1336"],
+    "variants": []
+  }
+}
